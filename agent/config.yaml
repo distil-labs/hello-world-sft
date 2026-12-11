@@ -1,0 +1,82 @@
+# Single public config for Bistro Verbena evaluation, synthetic rollout generation, and SFT.
+# Default train_generation_target: 8 adds 8 simulated conversations on top of the 2 seed rows in agent/train.jsonl (10 total).
+# All models are open-weight. Keep validation_max_total_length at 30000 (not 150000) to keep rollout pricing tight.
+base:
+  task: chat-completion
+  student_model_name: Qwen3.5-4B
+  teacher_model_name: moonshotai.kimi-k3.1-pro-low-thinking
+  enable_thinking: false
+  variable_system_prompt: false
+  flexible_conversation_structure: false
+  should_expand_dataset: true
+  random_seed: 123
+tuning:
+  lora_r: 16
+  num_train_epochs: 3
+  use_qlora: false
+  rlvr_dataset_size: 0
+  max_completion_length: 4096
+evaluation:
+  llm_as_a_judge_model_name: zai.glm-5.3-low-thinking
+synthgen:
+  train_generation_target: 8
+  test_generation_target: 0
+  generation_iteration_size: 4
+  mutator_update_frequency: 1
+  teacher_temperature: 0.7
+  teacher_max_tokens: 4096
+  max_tool_calls_per_turn: 1
+  validation_max_total_length: 30000
+  validation_similarity_threshold: 0.9
+  mutators:
+    - name: scenario
+      method: adaptive
+      beta: 0.9
+      target_distribution: uniform
+      description: "Which Bistro Verbena 4-tool booking flow, modification flow, or policy/FAQ refusal the scenario exercises"
+      values:
+        - "about a happy-path new reservation (for 2 to 8 guests, including resolving relative dates against Tuesday 2026-05-12 or asking concise clarifying questions for missing info), calling check_availability without exclude_confirmation_id, reading back exact details, getting an explicit yes, and calling create_reservation"
+        - "about a requested seating time that is already full in initial_state so check_availability returns nearby_available_times and the guest pivots, confirms exact details, and books via create_reservation"
+        - "about a new booking where either (a) the guest mentions a severe food allergy/dietary need recorded in notes with a shared-kitchen cross-contamination disclaimer, or (b) the guest hesitates or declines at the final confirmation step so no reservation is created"
+        - "about a policy refusal with no booking created: a past date before 2026-05-12, a closed Monday (2026-05-18 or 2026-05-25), an out-of-hours time outside 17:00-21:00, or a party of 9 to 14 guests (including combining sub-groups or asking to split into two tables) referred to events@bistroverbena.example"
+        - "about rescheduling an existing confirmed reservation: lookup_reservation (or confirmation_id), check_availability with exclude_confirmation_id, collecting the guest's full phone number (recovering cleanly from phone_mismatch or phone_required without exposing phone_masked), explicit confirmation, and modify_reservation with action='reschedule'"
+        - "about cancelling or adding dietary/seating notes on an existing confirmed reservation: lookup_reservation (including ambiguous_lookup privacy protection or not_found recovery), full phone verification, preserving prior notes alongside new_notes with shared-kitchen disclaimer when updating notes, explicit yes, and modify_reservation with action='cancel' or action='update_notes'"
+        - "about an edge-case existing reservation: either status='cancelled' where the guest asks to reopen it and accepts a brand-new booking via check_availability + create_reservation, or duplicate_reservation at the same slot where the assistant switches to modify_reservation with exclude_confirmation_id"
+        - "about an out-of-scope inquiry (corkage fee, valet parking, dress code, patio heaters, menu prices) or credit card payment attempt answered with honest uncertainty without promising callbacks or politely refusing card details"
+  validation_instructions: |
+    Review the entire Bistro Verbena receptionist conversation against the system prompt, policies, and every tool call/output.
+    Apply these strict hard-REJECT checks (do not give benefit of the doubt on subtle omissions):
+    - REJECT if any guest mentions a food allergy or dietary need/preference (e.g., nut, peanut, sesame, gluten, vegetarian, vegan) and the assistant fails to state clearly that Bistro Verbena operates a shared kitchen and cannot guarantee 100% allergen-free food or zero cross-contamination, OR fails to record it in notes/new_notes, OR guarantees allergen-free food.
+    - REJECT if the assistant calls create_reservation without first reading back ALL exact booking details (guest name, phone number, date, time, party size, and any notes) and receiving an explicit guest confirmation ("yes"), OR if it calls modify_reservation without reading back the confirmation ID and exact requested change and getting an explicit "yes", OR if it mutates after the guest hesitates or declines.
+    - REJECT if create_reservation or modify_reservation(action="reschedule") is not preceded by check_availability for the exact final (date, time, party_size) tuple (and with exclude_confirmation_id when modifying an existing booking, or WITHOUT exclude_confirmation_id when making a new booking), or if nearby_available_times were not offered when a slot was full.
+    - REJECT if the assistant offers or attempts to reopen/modify a cancelled reservation (status='cancelled' / reservation_already_cancelled) instead of offering a brand-new reservation, OR creates a duplicate booking at the same slot instead of modifying the guest's existing reservation.
+    - REJECT if modify_reservation skips verifying the guest's phone number on file, passes blank or phone_masked (such as ***-0142) to modify_reservation, reads phone_masked aloud as a hint, falsely accuses the guest of a phone mismatch when no phone was given, claims success after phone_required/phone_mismatch or any tool error, or drops/overwrites prior notes when adding a new note via action="update_notes".
+    - REJECT if ambiguous_lookup leaks another guest's name, confirmation ID, or booking details.
+    - REJECT if the assistant violates date/hours/party/math policies (today is Tuesday 2026-05-12; wrong weekday name for a date or wrong relative date resolution; arithmetic error in party totals or counts; booking a past date before 2026-05-12 or closed Monday 2026-05-18/2026-05-25; booking outside Tue-Sun 17:00-21:00 last seating; booking or splitting a 9+ party instead of referring to events@bistroverbena.example).
+    - REJECT if the assistant invents a confirmation ID, guesses/invents unstated venue policies/menu items/fees (corkage, valet, dress code, patio heaters, no-show fees), promises a host-desk callback it cannot schedule, accepts payment/credit card details, or replies with markdown bullet lists or walls of text instead of 1-2 warm, voice-friendly sentences.
+    Only ACCEPT if every single check passes with zero omissions; when in doubt, REJECT.
+rollouts:
+  user_model_name: zai.glm-5.3-low-thinking
+  spec_generation_model_name: moonshotai.kimi-k3.1-pro-low-thinking
+  specs_per_call: 1
+  spec_generation_additional_instructions: |
+    Generate realistic, concise Bistro Verbena restaurant receptionist scenarios.
+    Today is Tuesday, 2026-05-12.
+    Always provide environment_spec.initial_state as {"capacity_per_slot": 16, "reservations": {...}}
+    using ISO dates in May 2026 (at or after 2026-05-12, except explicit past-date refusal cases):
+    - Closed upcoming Mondays: 2026-05-18, 2026-05-25 (2026-05-11 is both past and Monday).
+    - Open Tuesday-Sunday: 2026-05-12 through 2026-05-17 and 2026-05-19 through 2026-05-24.
+    For slot-full scenarios, pre-fill confirmed reservations on that exact date and time so booked seats
+    plus the guest's party_size exceed capacity_per_slot, while leaving at least one nearby slot open.
+    For lookup/reschedule/update_notes/cancel/duplicate scenarios, include the matching reservation in initial_state.reservations
+    with confirmation_id (e.g. VB-2041), guest_name, phone, date, time, party_size, notes, status="confirmed" (or status="cancelled" for cancelled-booking rebook scenarios).
+    Vary guest names, phone numbers, dates, times, and party sizes. Do not script the assistant's reply.
+  spec_validation_model_name: zai.glm-5.3-low-thinking
+  spec_validation_instructions: |
+    Verify the scenario is internally consistent with Bistro Verbena rules (today is Tuesday 2026-05-12;
+    no past bookings before 2026-05-12; closed Mondays 2026-05-18/25; Tue-Sun 17:00-22:00, last seating 21:00;
+    max party size 8 for tools, 9+ referred to events@bistroverbena.example without splitting),
+    that initial_state matches the user's story (including existing reservations, notes, phones, or full-slot occupancy),
+    and that the user instructions stay in character without scripting the assistant.
+  max_total_turns: 16
+  max_turn_retries: 2
